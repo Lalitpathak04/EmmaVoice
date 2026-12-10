@@ -13,6 +13,7 @@ from speech_to_speech.VAD.energy_vad import FrameVAD
 from speech_to_speech.STT.whisper_stt import WhisperSTT
 from speech_to_speech.LLM.openai_compat_llm import OpenAICompatLLM
 from speech_to_speech.TTS.piper_tts import PiperTTS
+from speech_to_speech.VAD.silero_vad import SileroFrameVAD
 
 load_dotenv()
 
@@ -43,7 +44,7 @@ class SessionState:
     )
     history: list[dict[str, Any]] = field(default_factory=list)
     active_task: asyncio.Task[Any] | None = None
-    vad: FrameVAD = field(default_factory=FrameVAD)
+    vad: SileroFrameVAD = field(default_factory=SileroFrameVAD)
     memory: SessionMemory = field(default_factory=SessionMemory)
 
 

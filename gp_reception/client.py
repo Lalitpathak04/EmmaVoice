@@ -5,7 +5,10 @@ import contextlib
 import json
 import os
 import queue
+import threading
+import time
 import uuid
+from collections import deque
 
 import numpy as np
 import sounddevice as sd
@@ -20,7 +23,54 @@ SAMPLE_RATE = 16000
 CHANNELS = 1
 CHUNK_SAMPLES = 512  # 32 ms at 16 kHz
 TTS_SAMPLE_RATE = int(os.getenv("TTS_SAMPLE_RATE", "22050"))
-BARGE_IN_GRACE_SECONDS = float(os.getenv("BARGE_IN_GRACE_SECONDS", "0.4"))
+BARGE_IN_GRACE_SECONDS = float(os.getenv("BARGE_IN_GRACE_SECONDS", "0.25"))
+BARGE_IN_MIN_RMS = float(os.getenv("BARGE_IN_MIN_RMS", "420"))
+BARGE_IN_ECHO_RATIO = float(os.getenv("BARGE_IN_ECHO_RATIO", "1.35"))
+ALLOW_BARGE_IN = os.getenv("ALLOW_BARGE_IN", "1").lower() not in {"0", "false", "no"}
+
+
+class BargeInGate:
+    """Sends silence while the assistant plays, until the caller clearly talks over it."""
+
+    def __init__(self) -> None:
+        self._held: deque[bytes] = deque(maxlen=16)
+        self._loud: deque[bool] = deque(maxlen=10)
+        self._reset()
+
+    def _reset(self) -> None:
+        self._held.clear()
+        self._loud.clear()
+        self._echo = 0.0
+        self._seen = 0
+        self._open = False
+
+    def process(self, chunk: bytes, playing: bool) -> list[bytes]:
+        if not playing:
+            self._reset()
+            return [chunk]
+        if self._open:
+            return [chunk]
+
+        samples = np.frombuffer(chunk, dtype=np.int16).astype(np.float32)
+        rms = float(np.sqrt(np.mean(samples * samples)))
+        silence = bytes(len(chunk))
+        self._held.append(chunk)
+        self._seen += 1
+
+        if self._seen <= 15:  # first ~480 ms: measure the echo level
+            self._echo = max(self._echo, rms)
+            return [silence]
+
+        loud = rms >= max(BARGE_IN_MIN_RMS, self._echo * BARGE_IN_ECHO_RATIO)
+        self._loud.append(loud)
+        if not loud:
+            self._echo = max(rms, self._echo * 0.995)
+
+        if sum(self._loud) >= 5:
+            self._open = True
+            print(f"\n[Gate] Caller talking over assistant (rms={rms:.0f}, echo={self._echo:.0f})")
+            return list(self._held)  # include the start of what they said
+        return [silence]
 
 
 class AudioOutputPlayer:
@@ -30,6 +80,13 @@ class AudioOutputPlayer:
         self.sample_rate = sample_rate
         self._buf = bytearray()
         self._stream: sd.RawOutputStream | None = None
+        self._lock = threading.Lock()  # callback runs on the audio thread
+        self._last_audio = 0.0
+
+    def is_playing(self) -> bool:
+        with self._lock:
+            has_queued = bool(self._buf)
+        return has_queued or (time.monotonic() - self._last_audio < BARGE_IN_GRACE_SECONDS)
 
     def start(self) -> None:
         self._stream = sd.RawOutputStream(
@@ -43,22 +100,20 @@ class AudioOutputPlayer:
 
     def _callback(self, outdata: memoryview, frames: int, time_info, status) -> None:
         nbytes = frames * 2  # 2 bytes per int16 sample
-        available = len(self._buf)
-        if available >= nbytes:
-            outdata[:nbytes] = self._buf[:nbytes]
+        with self._lock:
+            data = bytes(self._buf[:nbytes])
             del self._buf[:nbytes]
-        elif available > 0:
-            outdata[:available] = self._buf[:available]
-            outdata[available:nbytes] = b"\x00" * (nbytes - available)
-            self._buf.clear()
-        else:
-            outdata[:nbytes] = b"\x00" * nbytes
+        if data:
+            self._last_audio = time.monotonic()
+        outdata[:nbytes] = data + b"\x00" * (nbytes - len(data))
 
     def enqueue(self, pcm16_bytes: bytes) -> None:
-        self._buf.extend(pcm16_bytes)
+        with self._lock:
+            self._buf.extend(pcm16_bytes)
 
     def clear(self) -> None:
-        self._buf.clear()
+        with self._lock:
+            self._buf.clear()
 
     def stop(self) -> None:
         if self._stream is not None:
@@ -76,7 +131,7 @@ async def safe_send(ws: websockets.ClientConnection, payload: dict) -> bool:
         return False
 
 
-async def send_session_update(ws: websockets.ClientConnection) -> None:
+async def send_session_update(ws: websockets.ClientConnection, allow_barge_in: bool) -> None:
     await safe_send(
         ws,
         {
@@ -86,7 +141,7 @@ async def send_session_update(ws: websockets.ClientConnection) -> None:
                 "tools": GP_TOOLS,
                 "turn_detection": {
                     "type": "server_vad",
-                    "interrupt_response": True,
+                    "interrupt_response": allow_barge_in,
                 },
             },
         },
@@ -139,6 +194,8 @@ async def mic_stream_loop(
     session_ready: asyncio.Event,
     stop_event: asyncio.Event,
     device: int | str | None = None,
+    player: AudioOutputPlayer | None = None,
+    allow_barge_in: bool = True,
 ) -> None:
     """Capture 16 kHz mono int16 mic audio in 512-sample chunks and stream base64 PCM."""
     await session_ready.wait()
@@ -153,6 +210,7 @@ async def mic_stream_loop(
         except queue.Full:
             pass
 
+    gate = BargeInGate()
     stream = sd.InputStream(
         samplerate=SAMPLE_RATE,
         channels=CHANNELS,
@@ -162,7 +220,8 @@ async def mic_stream_loop(
         callback=audio_callback,
     )
 
-    print(f"[Mic] Streaming live audio ({SAMPLE_RATE} Hz, {CHUNK_SAMPLES} samples/chunk). Speak anytime (barge-in enabled)...")
+    mode_label = "barge-in enabled" if allow_barge_in else "barge-in disabled (speaker-safe)"
+    print(f"[Mic] Streaming live audio ({SAMPLE_RATE} Hz, {CHUNK_SAMPLES} samples/chunk). Speak anytime ({mode_label})...")
     try:
         with stream:
             while not stop_event.is_set():
@@ -171,17 +230,23 @@ async def mic_stream_loop(
                 except queue.Empty:
                     continue
 
-                b64_pcm = base64.b64encode(pcm_chunk).decode("ascii")
-                sent = await safe_send(
-                    ws,
-                    {
-                        "type": "input_audio_buffer.append",
-                        "audio": b64_pcm,
-                    },
-                )
-                if not sent:
-                    stop_event.set()
-                    break
+                playing = player is not None and player.is_playing()
+                if playing and not allow_barge_in:
+                    # Pause outbound audio while assistant plays to prevent speaker echo/interrupts
+                    continue
+
+                chunks_to_send = gate.process(pcm_chunk, playing) if allow_barge_in else [pcm_chunk]
+                for out_chunk in chunks_to_send:
+                    sent = await safe_send(
+                        ws,
+                        {
+                            "type": "input_audio_buffer.append",
+                            "audio": base64.b64encode(out_chunk).decode("ascii"),
+                        },
+                    )
+                    if not sent:
+                        stop_event.set()
+                        break
     except asyncio.CancelledError:
         pass
 
@@ -191,8 +256,8 @@ async def receive_loop(
     session_ready: asyncio.Event,
     stop_event: asyncio.Event,
     player: AudioOutputPlayer | None = None,
+    allow_barge_in: bool = True,
 ) -> None:
-    assistant_speaking_until = 0.0
     try:
         async for raw in ws:
             msg = json.loads(raw)
@@ -200,7 +265,7 @@ async def receive_loop(
 
             if etype == "session.created":
                 print("[Server] session.created -> sending session.update")
-                await send_session_update(ws)
+                await send_session_update(ws, allow_barge_in=allow_barge_in)
 
             elif etype == "session.updated":
                 print("[Server] session.updated (GP instructions & tools active)")
@@ -208,13 +273,12 @@ async def receive_loop(
                 await send_initial_greeting(ws)
 
             elif etype == "input_audio_buffer.speech_started":
-                now = asyncio.get_running_loop().time()
-                if now < assistant_speaking_until:
-                    # Brief guard against speaker bleed right as assistant speech begins
-                    continue
-                print("\n[VAD] Speech started (barge-in)")
-                if player is not None:
-                    player.clear()
+                if allow_barge_in:
+                    print("\n[VAD] Speech started (barge-in)")
+                    if player is not None:
+                        player.clear()
+                else:
+                    print("\n[VAD] Speech started")
 
             elif etype == "input_audio_buffer.speech_stopped":
                 print("[VAD] Speech stopped -> transcribing...")
@@ -237,11 +301,6 @@ async def receive_loop(
                     pcm = base64.b64decode(b64_audio)
                     if player is not None:
                         player.enqueue(pcm)
-                    chunk_dur = len(pcm) / (TTS_SAMPLE_RATE * 2)
-                    assistant_speaking_until = max(
-                        assistant_speaking_until,
-                        asyncio.get_running_loop().time() + chunk_dur + BARGE_IN_GRACE_SECONDS,
-                    )
 
             elif etype == "response.function_call_arguments.done":
                 call_id = msg.get("call_id", "")
@@ -307,6 +366,7 @@ async def main() -> None:
     parser = argparse.ArgumentParser(description="EmmaVoice GP Reception Realtime Client")
     parser.add_argument("--text-only", action="store_true", help="Disable live microphone capture")
     parser.add_argument("--no-speaker", action="store_true", help="Disable speaker playback")
+    parser.add_argument("--no-barge-in", action="store_true", help="Pause mic streaming while Emma is speaking")
     parser.add_argument("--input-device", type=int, default=None, help="Sounddevice input device index")
     parser.add_argument("--list-devices", action="store_true", help="List audio devices and exit")
     args = parser.parse_args()
@@ -315,6 +375,7 @@ async def main() -> None:
         print(sd.query_devices())
         return
 
+    allow_barge_in = ALLOW_BARGE_IN and not args.no_barge_in
     session_ready = asyncio.Event()
     stop_event = asyncio.Event()
 
@@ -326,13 +387,22 @@ async def main() -> None:
     try:
         async with websockets.connect(REALTIME_URL) as ws:
             tasks = [
-                asyncio.create_task(receive_loop(ws, session_ready, stop_event, player)),
+                asyncio.create_task(
+                    receive_loop(ws, session_ready, stop_event, player, allow_barge_in=allow_barge_in)
+                ),
                 asyncio.create_task(text_input_loop(ws, session_ready, stop_event)),
             ]
             if not args.text_only:
                 tasks.append(
                     asyncio.create_task(
-                        mic_stream_loop(ws, session_ready, stop_event, device=args.input_device)
+                        mic_stream_loop(
+                            ws,
+                            session_ready,
+                            stop_event,
+                            device=args.input_device,
+                            player=player,
+                            allow_barge_in=allow_barge_in,
+                        )
                     )
                 )
 
