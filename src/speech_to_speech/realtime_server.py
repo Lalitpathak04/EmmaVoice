@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 import uvicorn
 
+from gp_reception.tools import normalize_tool_name
 from speech_to_speech.VAD.energy_vad import FrameVAD
 from speech_to_speech.STT.whisper_stt import WhisperSTT
 from speech_to_speech.LLM.openai_compat_llm import OpenAICompatLLM
@@ -19,7 +20,7 @@ load_dotenv()
 
 app = FastAPI(title="EmmaVoice Realtime Server")
 
-stt_engine = WhisperSTT(model_size="base.en", device="cpu", compute_type="int8")
+stt_engine = WhisperSTT(model_size="small.en", device="cpu", compute_type="int8")
 llm_engine = OpenAICompatLLM()
 tts_engine = PiperTTS()
 
@@ -46,6 +47,10 @@ class SessionState:
     active_task: asyncio.Task[Any] | None = None
     vad: SileroFrameVAD = field(default_factory=SileroFrameVAD)
     memory: SessionMemory = field(default_factory=SessionMemory)
+    # Tool calls sent to the client that haven't had a result back yet.
+    pending_call_ids: set[str] = field(default_factory=set)
+    # True when the caller's speech cancelled a reply that was still being generated.
+    interrupted: bool = False
 
 
 async def send_event(ws: WebSocket, payload: dict[str, Any]) -> None:
@@ -53,6 +58,22 @@ async def send_event(ws: WebSocket, payload: dict[str, Any]) -> None:
         await ws.send_text(json.dumps(payload))
     except (WebSocketDisconnect, RuntimeError):
         pass
+
+
+def build_instructions(state: SessionState) -> str:
+    """System prompt plus a short note of what's already been established this call."""
+    mem = state.memory
+    notes = []
+    if mem.verified and mem.patient_id:
+        notes.append(
+            f"The caller is verified as {mem.patient_name or 'the patient'} with patient_id "
+            f"{mem.patient_id}. Do not verify again; use this patient_id for slots and bookings."
+        )
+    else:
+        notes.append("The caller is not verified yet.")
+    if mem.last_booking_ref:
+        notes.append(f"Booking already made this call: {mem.last_booking_ref}.")
+    return f"{state.instructions}\n\nCurrent call state: {' '.join(notes)}"
 
 
 async def run_response(ws: WebSocket, state: SessionState) -> None:
@@ -66,7 +87,7 @@ async def run_response(ws: WebSocket, state: SessionState) -> None:
 
     try:
         result = await llm_engine.generate(
-            instructions=state.instructions,
+            instructions=build_instructions(state),
             messages=state.history,
             tools=state.tools,
         )
@@ -75,17 +96,19 @@ async def run_response(ws: WebSocket, state: SessionState) -> None:
         if result["tool_calls"]:
             assistant_tool_calls = []
             for tc in result["tool_calls"]:
+                normalized_name = normalize_tool_name(tc["name"])
+                state.pending_call_ids.add(tc["call_id"])
                 assistant_tool_calls.append({
                     "id": tc["call_id"],
                     "type": "function",
-                    "function": {"name": tc["name"], "arguments": tc["arguments"]},
+                    "function": {"name": normalized_name, "arguments": tc["arguments"]},
                 })
                 await send_event(ws, {
                     "type": "response.function_call_arguments.done",
                     "response_id": response_id,
                     "item_id": item_id,
                     "call_id": tc["call_id"],
-                    "name": tc["name"],
+                    "name": normalized_name,
                     "arguments": tc["arguments"],
                 })
 
@@ -104,8 +127,6 @@ async def run_response(ws: WebSocket, state: SessionState) -> None:
         # 2. Handle spoken text response
         reply_text = result["text"]
         if reply_text:
-            state.history.append({"role": "assistant", "content": reply_text})
-
             await send_event(ws, {
                 "type": "response.output_audio_transcript.delta",
                 "response_id": response_id,
@@ -120,6 +141,7 @@ async def run_response(ws: WebSocket, state: SessionState) -> None:
             })
 
             pcm_audio = await tts_engine.synthesize(reply_text)
+            state.history.append({"role": "assistant", "content": reply_text})
             if pcm_audio:
                 chunk_size = 4096
                 for i in range(0, len(pcm_audio), chunk_size):
@@ -230,14 +252,16 @@ async def realtime_endpoint(ws: WebSocket) -> None:
                 if vad_event == "speech_started":
                     if state.active_task and not state.active_task.done():
                         state.active_task.cancel()
+                        state.interrupted = True
                     await send_event(ws, {"type": "input_audio_buffer.speech_started"})
 
-                elif vad_event == "speech_stopped" and utterance:
+                elif vad_event == "speech_stopped":
                     await send_event(ws, {"type": "input_audio_buffer.speech_stopped"})
-                    if len(utterance) < MIN_UTTERANCE_BYTES:
-                        continue
-                    transcript = await stt_engine.transcribe(utterance)
+                    transcript = ""
+                    if utterance and len(utterance) >= MIN_UTTERANCE_BYTES:
+                        transcript = await stt_engine.transcribe(utterance)
                     if transcript:
+                        state.interrupted = False
                         item_id = f"item_{uuid.uuid4().hex[:12]}"
                         state.history.append({"role": "user", "content": transcript})
                         await send_event(ws, {
@@ -245,6 +269,11 @@ async def realtime_endpoint(ws: WebSocket) -> None:
                             "item_id": item_id,
                             "transcript": transcript,
                         })
+                        trigger_response(ws, state)
+                    elif state.interrupted:
+                        # A cough or noise cancelled Emma's reply and nothing was said:
+                        # generate the reply again instead of leaving the caller in silence.
+                        state.interrupted = False
                         trigger_response(ws, state)
 
             elif etype == "conversation.item.create":
@@ -261,6 +290,7 @@ async def realtime_endpoint(ws: WebSocket) -> None:
                         state.history.append({"role": "user", "content": joined})
                         await send_event(ws, {"type": "conversation.item.created", "item": item})
                 elif item_type == "function_call_output":
+                    state.pending_call_ids.discard(item.get("call_id", ""))
                     output_str = item.get("output", "{}")
                     state.history.append({
                         "role": "tool",
@@ -280,6 +310,10 @@ async def realtime_endpoint(ws: WebSocket) -> None:
                         pass
 
             elif etype == "response.create":
+                if state.pending_call_ids:
+                    # The model made several tool calls at once; answer only when every
+                    # result is in, otherwise the LLM API rejects the request.
+                    continue
                 trigger_response(ws, state)
 
             elif etype == "response.cancel":
